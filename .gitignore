@@ -1,0 +1,21 @@
+# Personal data & secrets -- NEVER upload
+# saved Pinterest login session (cookies) -- private!
+browser-profile/
+# downloaded images (personal content)
+images/
+# exported metadata / state / gallery (personal content)
+catalog.csv
+manifest.json
+gallery.html
+# export bundles
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Scratch / probes
+_diag*
+_probe*
