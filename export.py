@@ -161,18 +161,28 @@ def write_catalog(rows: dict) -> None:
 # --------------------------------------------------------------------------- #
 # Browser
 # --------------------------------------------------------------------------- #
-def launch_context(p, headless: bool):
+def launch_context(p, headless: bool, hidden: bool = False):
     """Launch a persistent context (keeps any manual login between runs),
-    preferring system Chrome, then Edge, then Playwright's bundled Chromium."""
+    preferring system Chrome, then Edge, then Playwright's bundled Chromium.
+
+    headless=True is unreliable for Pinterest (gated rendering, failed
+    downloads). Prefer headless=False with hidden=True: the browser runs
+    for real but its window is parked far off-screen, so nothing is visible
+    while the page still renders and downloads normally. Set hidden=False
+    (and headless=False) only when the user must see the window to log in.
+    """
     last_err = None
     attempts = [{"channel": "chrome"}, {"channel": "msedge"}, {}]
+    hidden_args = ["--window-position=-32000,-32000", "--window-size=1366,920"]
     for opts in attempts:
         try:
+            args = list(hidden_args) if (hidden and not headless) else []
             return p.chromium.launch_persistent_context(
                 user_data_dir=str(PROFILE_DIR),
                 headless=headless,
                 viewport={"width": 1366, "height": 920},
                 locale="cs-CZ",
+                args=args,
                 **opts,
             )
         except PWError as e:
@@ -182,6 +192,25 @@ def launch_context(p, headless: bool):
         "Install Google Chrome or make sure Microsoft Edge is available.\n"
         f"Last error: {last_err}"
     )
+
+
+def check_gated(context, url: str) -> bool:
+    """Open `url` in a throwaway page and report whether Pinterest is gating
+    it (login wall). Used as a pre-flight so we only show a visible browser
+    window when the user actually needs to sign in."""
+    page = context.new_page()
+    try:
+        safe_goto(page, url)
+        try:
+            page.wait_for_timeout(800)
+        except PWError:
+            pass
+        return is_gated(page)
+    finally:
+        try:
+            page.close()
+        except PWError:
+            pass
 
 
 def is_gated(page) -> bool:
@@ -425,6 +454,166 @@ def safe_goto(page, url: str, tries: int = 2) -> bool:
     return False
 
 
+JS_BOARDS = r"""
+() => {
+  const me = location.pathname.split('/').filter(Boolean)[0];
+  const reserved = ['pins','saved','created','boards','followers','following','more'];
+  const out = {};
+  for (const a of document.querySelectorAll('a[href]')) {
+    const href = a.getAttribute('href') || '';
+    const m = href.match(new RegExp('^/' + me + '/([^/]+)/$'));
+    if (!m) continue;
+    const slug = m[1];
+    if (slug.startsWith('_') || reserved.includes(slug)) continue;
+    if (out[slug]) continue;
+    const card = a.closest('[data-test-id="profile-board-card"]') || a;
+    const txt = (a.innerText || '').replace(/\s+/g, ' ').trim();
+    let name = '';
+    const t = card.querySelector('[data-test-id="board-card-title"]');
+    if (t) name = (t.innerText || '').trim();
+    if (!name) name = txt.split(',')[0];
+    name = name.replace(/\s+/g, ' ').replace(/[\s,]+$/, '').trim();
+    let pin = null;
+    const pm = txt.match(/(\d+)\s*pin/);
+    if (pm) pin = parseInt(pm[1], 10);
+    const img = card.querySelector('img');
+    out[slug] = {
+      slug, name: name || slug, url: location.origin + href,
+      pin_count: pin, cover: img ? (img.getAttribute('src') || '') : '',
+    };
+  }
+  return Object.values(out);
+}
+"""
+
+
+def list_boards(context, profile_url, *, on_log=log, max_idle_rounds=4,
+                hard_cap_rounds=80):
+    """Open a Pinterest profile and return its public boards, scrolling until
+    no new ones appear. Each board is {slug, name, url, pin_count, cover}.
+    Returns (boards, gated): gated is True if a login wall was shown."""
+    page = context.pages[0] if context.pages else context.new_page()
+    on_log(f"Opening profile: {profile_url}")
+    if not safe_goto(page, profile_url):
+        return [], False
+    page.wait_for_timeout(4000)
+    gated = is_gated(page)
+    boards: dict[str, dict] = {}
+    idle = 0
+    for _ in range(hard_cap_rounds):
+        before = len(boards)
+        try:
+            for b in page.evaluate(JS_BOARDS):
+                boards.setdefault(b["slug"], b)
+        except PWError:
+            break
+        on_log(f"  {len(boards)} boards found...")
+        if len(boards) == before:
+            idle += 1
+            if idle >= max_idle_rounds:
+                break
+        else:
+            idle = 0
+        page.mouse.wheel(0, 2200)
+        page.wait_for_timeout(1100)
+    return sorted(boards.values(), key=lambda b: (b["name"] or "").lower()), gated
+
+
+def _console_login_prompt(page, url):
+    """Default (CLI) login handler: explain and wait for Enter."""
+    log("\n" + "=" * 68)
+    log("Pinterest is showing a LOGIN GATE for this board.")
+    log("The board is public, but to collect ALL pins with their IDs,")
+    log("URLs and descriptions you need YOUR OWN signed-in session.")
+    log("")
+    log("  -> In the browser window that just opened, sign in to")
+    log("     Pinterest yourself (this tool never sees your password),")
+    log("     then come back here.")
+    log("  -> Or just press Enter to continue WITHOUT signing in and")
+    log("     export only the public thumbnails.")
+    log("=" * 68)
+    try:
+        input("Press Enter when you're ready to continue... ")
+    except EOFError:
+        log("(no interactive input available; continuing gated)")
+
+
+def export_board(context, url, catalog_rows, manifest, already, *,
+                 no_login=False, delay=0.4, on_log=log, on_progress=None,
+                 request_login=None):
+    """Export one board into the current IMAGES_DIR / catalog / manifest.
+
+    catalog_rows, manifest and already are mutated in place (so several boards
+    can share one catalog). request_login(page, url), if given, is called when
+    a login gate appears instead of the console prompt -- the GUI uses this to
+    let the user sign in. Returns (downloaded, failed, collected, gated)."""
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    page = context.pages[0] if context.pages else context.new_page()
+    on_log(f"Opening board: {url}")
+    if not safe_goto(page, url):
+        return (0, 0, 0, False)
+    page.wait_for_timeout(4000)
+
+    if is_gated(page) and not no_login:
+        (request_login or _console_login_prompt)(page, url)
+        if safe_goto(page, url):
+            page.wait_for_timeout(3500)
+        on_log("Still gated -> public thumbnails only." if is_gated(page)
+               else "Signed-in session detected -> full extraction.")
+    gated_now = is_gated(page)
+
+    on_log("Scrolling the board to collect pins...")
+    pins = scroll_and_collect(page)
+    if not pins:
+        on_log("No pins collected (board empty/private or layout changed).")
+        return (0, 0, 0, gated_now)
+    on_log(f"Collected {len(pins)} pins.")
+
+    new_pins = []
+    for pin in pins:
+        key = pin["pin_id"] or safe_filename("", pin["image_url"])
+        if key not in already:
+            new_pins.append((key, pin))
+    on_log(f"{len(new_pins)} new pin(s) to download "
+           f"({len(pins) - len(new_pins)} already have).")
+
+    request = context.request
+    downloaded = failed = 0
+    total = len(new_pins)
+    for i, (key, pin) in enumerate(new_pins, 1):
+        fname = safe_filename(pin["pin_id"], pin["image_url"])
+        dest = IMAGES_DIR / fname
+        if dest.exists():
+            on_log(f"  [{i}/{total}] exists, skipping {fname}")
+        else:
+            if not download_image(request, pin["image_url"], dest):
+                failed += 1
+                on_log(f"  [{i}/{total}] FAILED {pin['image_url'][:55]}")
+                if on_progress:
+                    on_progress(i, total)
+                continue
+            downloaded += 1
+            on_log(f"  [{i}/{total}] saved {fname}")
+        catalog_rows[key] = {
+            "pin_id": pin["pin_id"],
+            "description": pin["description"],
+            "image_filename": fname,
+            "image_url": pin["image_url"],
+            "pin_url": pin["pin_url"],
+            "downloaded_at": now_iso(),
+        }
+        manifest.setdefault("keys", {})[key] = {
+            "filename": fname, "pin_id": pin["pin_id"],
+        }
+        already.add(key)
+        if on_progress:
+            on_progress(i, total)
+        time.sleep(delay)
+
+    manifest["board_url"] = url
+    return (downloaded, failed, len(pins), gated_now)
+
+
 def run(args) -> int:
     IMAGES_DIR.mkdir(exist_ok=True)
     manifest = load_manifest()
@@ -438,103 +627,20 @@ def run(args) -> int:
         except RuntimeError as e:
             log(f"ERROR: {e}")
             return 1
-        page = context.pages[0] if context.pages else context.new_page()
-
-        log(f"Opening board: {args.url}")
-        if not safe_goto(page, args.url):
-            context.close()
-            return 1
-        page.wait_for_timeout(4000)
-
-        # Handle the login gate (authorized-session path).
-        if is_gated(page):
-            if args.no_login:
-                log("\nNOTICE: The board is public but Pinterest is showing a "
-                    "login gate for logged-out visitors.")
-                log("Running in --no-login mode: exporting only the publicly "
-                    "visible thumbnails. Pin IDs / URLs / descriptions and pins "
-                    "beyond the gate are not available without signing in.")
-            else:
-                log("\n" + "=" * 68)
-                log("Pinterest is showing a LOGIN GATE for this board.")
-                log("The board is public, but to collect ALL pins with their IDs,")
-                log("URLs and descriptions you need YOUR OWN signed-in session.")
-                log("")
-                log("  -> In the browser window that just opened, sign in to")
-                log("     Pinterest yourself (this tool never sees your password),")
-                log("     then come back here.")
-                log("  -> Or just press Enter to continue WITHOUT signing in and")
-                log("     export only the public thumbnails.")
-                log("=" * 68)
-                try:
-                    input("Press Enter when you're ready to continue... ")
-                except EOFError:
-                    log("(no interactive input available; continuing gated)")
-                # Reload the board in case login changed what we can see.
-                if safe_goto(page, args.url):
-                    page.wait_for_timeout(3500)
-                if is_gated(page):
-                    log("Still gated (not signed in) -> exporting public "
-                        "thumbnails only.")
-                else:
-                    log("Signed-in session detected -> full extraction enabled.")
-
-        gated_now = is_gated(page)
-
-        log("\nScrolling the board to collect pins...")
-        pins = scroll_and_collect(page)
-        if not pins:
-            log("\nNo pins could be collected. The board may be empty, private, "
-                "or Pinterest changed its layout. Nothing was downloaded.")
+        if args.no_login:
+            log("Running in --no-login mode: public content only.")
+        downloaded, failed, collected, gated_now = export_board(
+            context, args.url, catalog_rows, manifest, already,
+            no_login=args.no_login, delay=args.delay,
+        )
+        if collected == 0 and downloaded == 0 and failed == 0:
             context.close()
             return 2
-        log(f"\nCollected {len(pins)} pins from the page.")
 
-        # Decide which pins are new (incremental).
-        new_pins = []
-        for pin in pins:
-            key = pin["pin_id"] or safe_filename("", pin["image_url"])
-            if key in already:
-                continue
-            new_pins.append((key, pin))
-        log(f"{len(new_pins)} new pin(s) to download "
-            f"({len(pins) - len(new_pins)} already have.)")
-
-        request = context.request
-        downloaded = 0
-        failed = 0
-        for i, (key, pin) in enumerate(new_pins, 1):
-            fname = safe_filename(pin["pin_id"], pin["image_url"])
-            dest = IMAGES_DIR / fname
-            if dest.exists():
-                log(f"  [{i}/{len(new_pins)}] exists, skipping {fname}")
-            else:
-                ok = download_image(request, pin["image_url"], dest)
-                if not ok:
-                    failed += 1
-                    log(f"  [{i}/{len(new_pins)}] FAILED {pin['image_url'][:60]}")
-                    continue
-                downloaded += 1
-                log(f"  [{i}/{len(new_pins)}] saved {fname}")
-            # Record in catalog + manifest.
-            row = {
-                "pin_id": pin["pin_id"],
-                "description": pin["description"],
-                "image_filename": fname,
-                "image_url": pin["image_url"],
-                "pin_url": pin["pin_url"],
-                "downloaded_at": now_iso(),
-            }
-            catalog_rows[key] = row
-            manifest.setdefault("keys", {})[key] = {
-                "filename": fname, "pin_id": pin["pin_id"],
-            }
-            time.sleep(args.delay)  # be polite to the CDN
-
-        manifest["board_url"] = args.url
         save_manifest(manifest)
         write_catalog(catalog_rows)
-        write_gallery(catalog_rows)
+        if not getattr(args, "no_gallery", False):
+            write_gallery(catalog_rows)
 
         log("\n" + "-" * 60)
         log(f"Downloaded this run : {downloaded}")
@@ -546,12 +652,10 @@ def run(args) -> int:
         if gated_now:
             log("\nNOTE: This run was GATED (not signed in). Pin IDs, original")
             log("pin URLs and descriptions are blank, and only the publicly")
-            log("visible thumbnails were available. Sign in (see prompt above)")
-            log("on the next run for complete data.")
+            log("visible thumbnails were available. Sign in on the next run.")
 
         if args.zip:
-            zip_path = make_zip()
-            log(f"\nZIP bundle created  : {zip_path}")
+            log(f"\nZIP bundle created  : {make_zip()}")
 
         context.close()
     return 0
@@ -564,6 +668,8 @@ def parse_args(argv):
                     help="Public board URL (default: the preconfigured board).")
     ap.add_argument("--no-login", action="store_true",
                     help="Never pause for manual login; export public content only.")
+    ap.add_argument("--no-gallery", action="store_true",
+                    help="Skip gallery.html (still writes images + catalog.csv).")
     ap.add_argument("--zip", action="store_true",
                     help="Also create a ZIP bundle of images + catalog at the end.")
     ap.add_argument("--headless", action="store_true",

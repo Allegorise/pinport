@@ -8,7 +8,32 @@ gallery, supports incremental updates, and can bundle everything into a ZIP.
 Everything stays **on your machine**. Nothing is uploaded anywhere. The tool
 does **not** use the Pinterest API and does **not** need API credentials.
 
-Default board: `https://cz.pinterest.com/novotnapajush/autumn-2026-outfits/`
+There are two ways to use it: a **desktop app** (a window — easiest) and a
+**command line** (for scripting).
+
+---
+
+## The app (PinPort.exe)
+
+Double-click **`PinPort.exe`** (no Python needed — build it once, see below). A
+window opens:
+
+1. **Paste the link to your Pinterest profile** (e.g.
+   `https://cz.pinterest.com/novotnapajush/`) and click **Načíst nástěnky**
+   (Load boards). The app lists every board on that profile with its pin count.
+2. **Tick the boards** you want (or “Vybrat vše” / “Zrušit výběr”).
+3. Pick **what to download**:
+   - **Jen fotky do složky** — just the images, each board into its own
+     subfolder. No extra files.
+   - **Fotky + HTML galerie a katalog** — images plus `catalog.csv` and a
+     browsable `gallery.html`.
+4. Choose the output folder (and optionally “Na konci vytvořit ZIP”), then click
+   **Stáhnout vybrané** (Download selected).
+
+If Pinterest asks you to sign in, a browser window opens — sign in there
+yourself (the app never sees your password) and your session is remembered for
+next time. The app keeps that session in a `browser-profile/` folder next to the
+`.exe`.
 
 ---
 
@@ -99,21 +124,20 @@ Build it (needs Python + the steps above, once):
 
 ```powershell
 python -m pip install pyinstaller
-python -m PyInstaller --onefile --console --name PinPort --collect-all playwright export.py
+python icon_gen.py
+python -m PyInstaller --onefile --windowed --name PinPort --icon app.ico --collect-all playwright pinport_app.py
 ```
 
-The result is `dist\PinPort.exe` (~48 MB). **The `.exe` reads and writes its
-data in the folder it sits in** (`images\`, `catalog.csv`, `browser-profile\`,
-etc.), so put it wherever you want the export to live and run it there:
+`--windowed` builds the **app** (the window — no console pops up); `--icon
+app.ico` gives it the PinPort icon. The result is `dist\PinPort.exe` (~50 MB).
+**The `.exe` keeps its login session (`browser-profile\`) in the folder it sits
+in**, so put it wherever you like and run it from there. Double-click it to open
+the app.
 
-```powershell
-.\PinPort.exe --url "https://cz.pinterest.com/novotnapajush/NAZEV/"
-```
-
-All the same flags work (`--no-login`, `--zip`, `--help`, ...). To keep using
-your existing login and catalog, drop `PinPort.exe` next to your current
-`browser-profile\` and `catalog.csv`. The `.exe` is a build artifact and is
-git-ignored; share it via a GitHub Release rather than committing it.
+If you prefer the command line instead of the app, you can also build the CLI
+from `export.py` with `--console` and run it with flags (`--url`, `--no-login`,
+`--zip`, `--help`, ...). The `.exe` is a build artifact and is git-ignored;
+share it via a GitHub Release rather than committing it.
 
 ## Output
 
@@ -154,3 +178,9 @@ when opened directly in a real browser).
 - Does not bypass login walls, CAPTCHAs, or anti-bot protections.
 - Does not use the Pinterest API or store credentials.
 - Keeps all data local.
+
+---
+
+## License
+
+MIT — Copyright (c) 2026 Pavla Novotná (Allegorise). See [LICENSE](LICENSE).
