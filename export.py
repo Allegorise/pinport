@@ -55,8 +55,14 @@ from playwright.sync_api import (
 
 DEFAULT_BOARD = "https://cz.pinterest.com/novotnapajush/autumn-2026-outfits/"
 
-# Files / folders (all relative to this script's directory).
-BASE = Path(__file__).resolve().parent
+# Files / folders live next to the program. When frozen by PyInstaller,
+# __file__ points into a temp extraction dir, so use the .exe's own folder
+# instead -- that way images/, catalog.csv, browser-profile/ etc. land
+# beside the executable the user double-clicked.
+if getattr(sys, "frozen", False):
+    BASE = Path(sys.executable).resolve().parent
+else:
+    BASE = Path(__file__).resolve().parent
 PROFILE_DIR = BASE / "browser-profile"   # persistent login session
 IMAGES_DIR = BASE / "images"
 CATALOG_CSV = BASE / "catalog.csv"
@@ -398,6 +404,27 @@ def make_zip() -> Path:
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
+def safe_goto(page, url: str, tries: int = 2) -> bool:
+    """Navigate to a URL, tolerating transient aborts. Pinterest sometimes
+    aborts the first navigation (net::ERR_ABORTED) or times out; retry once
+    before giving up. Returns True on success, False otherwise."""
+    for attempt in range(1, tries + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            return True
+        except (PWTimeout, PWError) as e:
+            if attempt < tries:
+                log(f"  load attempt {attempt} failed ({str(e).splitlines()[0][:60]}); retrying...")
+                try:
+                    page.wait_for_timeout(2500)
+                except PWError:
+                    return False
+            else:
+                log(f"ERROR: Could not load the board after {tries} attempts.")
+                log("Check your connection and that the board URL is public.")
+    return False
+
+
 def run(args) -> int:
     IMAGES_DIR.mkdir(exist_ok=True)
     manifest = load_manifest()
@@ -414,10 +441,7 @@ def run(args) -> int:
         page = context.pages[0] if context.pages else context.new_page()
 
         log(f"Opening board: {args.url}")
-        try:
-            page.goto(args.url, wait_until="domcontentloaded", timeout=60000)
-        except PWTimeout:
-            log("ERROR: Timed out loading the board. Check your connection/URL.")
+        if not safe_goto(page, args.url):
             context.close()
             return 1
         page.wait_for_timeout(4000)
@@ -447,12 +471,8 @@ def run(args) -> int:
                 except EOFError:
                     log("(no interactive input available; continuing gated)")
                 # Reload the board in case login changed what we can see.
-                try:
-                    page.goto(args.url, wait_until="domcontentloaded",
-                              timeout=60000)
+                if safe_goto(page, args.url):
                     page.wait_for_timeout(3500)
-                except PWTimeout:
-                    pass
                 if is_gated(page):
                     log("Still gated (not signed in) -> exporting public "
                         "thumbnails only.")

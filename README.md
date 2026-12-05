@@ -89,6 +89,32 @@ downloaded (in `manifest.json`) and fetches **only newly discovered pins**.
 
 ---
 
+## Standalone `.exe` (no Python needed)
+
+You can build a single `PinPort.exe` that runs without a Python install. You
+still need Chrome or Edge on the machine (the `.exe` drives your system
+browser; it does not bundle one).
+
+Build it (needs Python + the steps above, once):
+
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --onefile --console --name PinPort --collect-all playwright export.py
+```
+
+The result is `dist\PinPort.exe` (~48 MB). **The `.exe` reads and writes its
+data in the folder it sits in** (`images\`, `catalog.csv`, `browser-profile\`,
+etc.), so put it wherever you want the export to live and run it there:
+
+```powershell
+.\PinPort.exe --url "https://cz.pinterest.com/novotnapajush/NAZEV/"
+```
+
+All the same flags work (`--no-login`, `--zip`, `--help`, ...). To keep using
+your existing login and catalog, drop `PinPort.exe` next to your current
+`browser-profile\` and `catalog.csv`. The `.exe` is a build artifact and is
+git-ignored; share it via a GitHub Release rather than committing it.
+
 ## Output
 
 All created in this folder:

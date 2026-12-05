@@ -16,6 +16,14 @@ __pycache__/
 .venv/
 venv/
 
+# PyInstaller build artifacts (the .exe is a 48 MB binary -- don't commit it;
+# attach it to a GitHub Release instead if you want to share it)
+build/
+dist/
+*.spec
+*.exe
+_exetest/
+
 # Scratch / probes
 _diag*
 _probe*
